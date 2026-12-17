@@ -19,13 +19,34 @@ import argparse
 import base64
 import html
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
 THEMES = ("ink", "simona")
+VERSION_LABELS = {"original": "原版", "detailed": "详细", "quick": "快速",
+                  "standard": "标准", "deep": "科研精读"}
+
+
+def write_text(path: Path, text: str):
+    """同目录原子替换，避免并发读取只写了一半的 JSON 或网页。"""
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+        tmp.write(text)
+    try:
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def version_path(pid: str, version: str) -> Path:
+    if (not re.fullmatch(r"[\w-][\w.-]{0,119}", pid) or "__" in pid or pid.endswith(".")
+            or pid.casefold() == "papers" or not re.fullmatch(r"[\w-]{1,48}", version)):
+        raise ValueError("论文 ID 或版本名不合法，请用字母、数字、短横线或单个下划线。")
+    return ROOT / "content" / (f"{pid}.json" if version == "original" else f"{pid}__{version}.json")
 
 # 主题显示名（用于页内切换器）。默认取 THEMES 顺序。
 THEME_LABELS = {
@@ -65,7 +86,16 @@ def _toolbar_css() -> str:
 .ptool-collapse{background:rgba(255,255,255,.92);backdrop-filter:blur(8px);border:1px solid #e7e3dc;border-radius:999px;padding:.4rem .8rem;box-shadow:0 2px 10px rgba(0,0,0,.08);color:#8a867f;cursor:pointer;font-size:.9rem;line-height:1}
 .ptoolbar.hidden .ptool-row{display:none}
 .ptoolbar.hidden .ptool-collapse{display:block}
-@media(max-width:640px){.ptool-row .lbl{display:none}}
+.ptoolbar{max-width:calc(100vw - 32px)}
+.ptool-row{flex-wrap:wrap;justify-content:flex-end;max-width:100%;border-radius:20px}
+.evidence{font-size:.82rem;line-height:1.6;opacity:.8;margin:6px 0 14px;overflow-wrap:anywhere}
+.evidence code{font-family:inherit}
+.evidence a{color:inherit;text-decoration:underline;text-underline-offset:3px}
+.wrap{overflow-wrap:anywhere}
+.formula-box .katex-display{overflow-x:auto;overflow-y:hidden;padding:.4rem 0}
+.formula-box .katex-display>.katex{min-width:max-content}
+.table-wrap{max-width:100%}
+@media(max-width:850px){.ptool-row .lbl{display:none}.ptool-row button,.ptool-row .pbtn{padding:.3rem .55rem}.ptoolbar{position:sticky;top:6px;margin:6px auto}.ptool-row{justify-content:center}}
 </style>"""
 
 
@@ -80,10 +110,9 @@ def _toolbar(theme: str, versions: list[str], active_version: str, source_url: s
     theme_seg = f'<span class="lbl">主题</span>{theme_btns}'
 
     if len(versions) >= 2:
-        version_labels = {"original": "原版", "detailed": "详细"}
         vbtns = "".join(
-            f'<button data-set-version="{v}" class="{"active" if v == active_version else ""}">'
-            f'{html.escape(version_labels.get(v, v))}</button>'
+            f'<button data-set-version="{html.escape(v)}" class="{"active" if v == active_version else ""}">'
+            f'{html.escape(VERSION_LABELS.get(v, v))}</button>'
             for v in versions
         )
         version_seg = f'<span class="lbl">版本</span>{vbtns}'
@@ -141,9 +170,11 @@ def _toolbar_js() -> str:
   try{ savedT=localStorage.getItem('paper-theme'); }catch(e){}
   try{ savedV=localStorage.getItem('paper-version'); }catch(e){}
   var meta=document.querySelector('meta[name=paper-theme]');
-  applyTheme(savedT || (meta && meta.content) || 'ink');
+  var params = new URLSearchParams(location.search);
+  applyTheme([params.get('theme'),savedT,meta.content].find(t=>['ink','simona'].includes(t)) || 'ink');
   var ver=document.querySelector('meta[name=paper-version]');
-  applyVersion(savedV || (ver && ver.content) || 'original');
+  var versions=Array.from(document.querySelectorAll('main [data-version-block]'),el=>el.dataset.versionBlock);
+  applyVersion([params.get('version'),savedV,ver.content].find(v=>versions.includes(v)) || versions[0]);
 })();
 </script>
 <script>
@@ -161,10 +192,9 @@ function togglePtool(){
 
 def put_version(pid: str, version: str, data: dict) -> Path:
     """把某版本数据写回 content/<pid>.json(original) 或 <pid>__<version>.json。"""
-    out = ROOT / "content" / (f"{pid}.json" if version == "original" else f"{pid}__{version}.json")
-    data.setdefault("id", pid)
-    data.setdefault("version", version)
-    out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    out = version_path(pid, version)
+    data.update(id=pid, version=version)
+    write_text(out, json.dumps(data, ensure_ascii=False, indent=2))
     return out
 
 
@@ -172,16 +202,16 @@ def load_versions(pid: str) -> dict[str, dict]:
     """扫描 content/<id>*.json，返回 {version: data}。默认版本(无 __ 后缀)记为 "original"。"""
     versions = {}
     # 默认/基础版本
-    base = ROOT / "content" / f"{pid}.json"
+    base = version_path(pid, "original")
     if base.exists():
         try:
             versions["original"] = json.loads(base.read_text(encoding="utf-8"))
         except Exception:
             pass
     # __ 后缀版本
-    for f in (ROOT / "content").glob(f"{pid}__*.json"):
+    for f in sorted((ROOT / "content").glob(f"{pid}__*.json")):
         v = f.stem.split("__", 1)[-1]
-        if "meta" in v:
+        if v == "meta" or not re.fullmatch(r"[\w-]{1,48}", v):
             continue
         try:
             versions[v] = json.loads(f.read_text(encoding="utf-8"))
@@ -206,7 +236,7 @@ def md(text: str) -> str:
     t = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
     t = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"<em>\1</em>", t)
     t = re.sub(r"`([^`]+?)`", r"<code>\1</code>", t)
-    t = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', t)
+    t = re.sub(r'\[([^\]]+)\]\((https?://[^\s")<>]+)\)', r'<a href="\2" rel="noopener">\1</a>', t)
     return t
 
 
@@ -215,10 +245,15 @@ def paras(text: str) -> str:
     return "\n".join(f"<p>{md(p.strip())}</p>" for p in parts)
 
 
-def evidence_html(ev: str | None) -> str:
+def evidence_html(ev: str | None, pdf: str = "") -> str:
     if not ev:
         return ""
-    return f'<div class="evidence">原文依据：<code>{html.escape(ev)}</code></div>'
+    page = re.search(r"第\s*(\d+)(?:[\s–—\-、,，至\d]*)页|\b(?:pages?|pp?)\.?\s*(\d+)", ev, re.I)
+    text = html.escape(ev)
+    if pdf and page:
+        number = int(page[1] or page[2])
+        text = f'<a href="{html.escape(pdf)}#page={number}" target="_blank" rel="noopener">{text}</a>'
+    return f'<div class="evidence">原文依据：<code>{text}</code></div>'
 
 
 def resolve_asset(src: str, out_dir: Path, inline: bool) -> str:
@@ -228,14 +263,13 @@ def resolve_asset(src: str, out_dir: Path, inline: bool) -> str:
     if re.match(r"^(https?:|data:)", src):
         return src
     # 相对路径基于 content/ 目录解析
-    cand = ROOT / "content" / src
-    if cand.exists():
-        content_bytes = cand.read_bytes()
-    else:
-        cand2 = ROOT / src
-        if not cand2.exists():
-            return ""  # 找不到则跳过该图（渲染时不输出 img）
-        content_bytes = cand2.read_bytes()
+    cand = (ROOT / "content" / src).resolve()
+    if not cand.is_file():
+        cand = (ROOT / src).resolve()
+    if (not cand.is_relative_to(ROOT) or not cand.is_file()
+            or cand.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif")):
+        return ""
+    content_bytes = cand.read_bytes()
     if inline:
         ext = cand.suffix.lower().lstrip(".") or "png"
         mime = {"jpg": "jpeg", "svg": "svg+xml"}.get(ext, ext)
@@ -245,11 +279,11 @@ def resolve_asset(src: str, out_dir: Path, inline: bool) -> str:
     target = out_dir / "assets" / out_dir.name / Path(src).name
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(content_bytes)
-    return str(rel)
+    return rel.as_posix()
 
 
 def _wrap_tex(tex: str) -> str:
-    """确保公式文本带了 KaTeX 分隔符，并做 HTML 转义以免 < 等被当作标签。
+    r"""确保公式文本带了 KaTeX 分隔符，并做 HTML 转义以免 < 等被当作标签。
 
     - 已含 \$...\$ 或 \$\$...\$\$ 则保留分隔符；
     - 否则包成 display 模式 \$\$...\$\$；
@@ -269,7 +303,7 @@ def _wrap_tex(tex: str) -> str:
     return _html.escape(tex, quote=False)
 
 
-def render_blocks(blocks: list, out_dir: Path, inline: bool) -> str:
+def render_blocks(blocks: list, out_dir: Path, inline: bool, pdf: str = "") -> str:
     html_parts: list[str] = []
     for b in blocks:
         t = b.get("type")
@@ -305,21 +339,21 @@ def render_blocks(blocks: list, out_dir: Path, inline: bool) -> str:
                 html_parts.append(paras(p))
                 continue
             cap = md(b.get("caption", ""))
-            ev = evidence_html(b.get("evidence"))
+            ev = evidence_html(b.get("evidence"), pdf)
             html_parts.append(
                 f'<figure class="paper-figure"><img src="{html.escape(out_src)}" alt="{html.escape(b.get("caption",""))}" loading="lazy">'
                 f'<figcaption>{cap}{ev}</figcaption></figure>'
             )
         elif t == "formula":
             note = f'<div class="f-note">{paras(b.get("note",""))}</div>' if b.get("note") else ""
-            ev = evidence_html(b.get("evidence"))
+            ev = evidence_html(b.get("evidence"), pdf)
             tex = _wrap_tex(b.get("tex", ""))
             html_parts.append(
                 f'<div class="formula-box"><div class="f-label">{html.escape(b.get("title","关键公式"))}</div>'
                 f'<div>{tex}</div>{note}{ev}</div>'
             )
         elif t == "architecture":
-            ev = evidence_html(b.get("evidence"))
+            ev = evidence_html(b.get("evidence"), pdf)
             html_parts.append(
                 f'<div class="architecture">{html.escape(b.get("text",""))}</div>{ev}'
             )
@@ -341,7 +375,7 @@ def render_blocks(blocks: list, out_dir: Path, inline: bool) -> str:
                     c += html.escape(str(cell)) + "</td>"
                     cells.append(c)
                 tbody.append("<tr>" + "".join(cells) + "</tr>")
-            caption = f'<div class="t-caption">{md(b.get("caption",""))}{evidence_html(b.get("evidence"))}</div>' if (b.get("caption") or b.get("evidence")) else ""
+            caption = f'<div class="t-caption">{md(b.get("caption",""))}{evidence_html(b.get("evidence"), pdf)}</div>' if (b.get("caption") or b.get("evidence")) else ""
             html_parts.append(
                 f'<div class="table-wrap"><table class="results"><thead>{thead}</thead>'
                 f"<tbody>{''.join(tbody)}</tbody></table>{caption}</div>"
@@ -368,11 +402,11 @@ def render_blocks(blocks: list, out_dir: Path, inline: bool) -> str:
                   f'{"<span class=o-sub>"+md(overall_sub)+"</span>" if overall_sub else ""}</div>')
             summary = (f"<p>{md(b['summary'])}</p>" if b.get("summary") else "")
             html_parts.append(
-                f'<div class="prof-review"><div class="h">博导审稿</div>{summary}'
+                f'<div class="prof-review"><div class="h">AI 模拟审稿</div>{summary}'
                 f'<div class="dim-list">{dims}</div>{oh}</div>'
             )
         elif t == "callout":
-            kind = b.get("kind", "info")
+            kind = html.escape(b.get("kind", "info"))
             icon = {"info": "ℹ️", "warn": "⚠️", "tip": "💡"}.get(kind, "ℹ️")
             title = f'<div class="c-title">{md(b.get("title",""))}</div>' if b.get("title") else ""
             html_parts.append(
@@ -389,7 +423,8 @@ def render_blocks(blocks: list, out_dir: Path, inline: bool) -> str:
             text = b.get("text") if isinstance(b, dict) else None
             if isinstance(text, str) and text.strip():
                 html_parts.append(paras(text))
-            # 否则静默跳过（可在控制台提示）
+        if t not in ("figure", "formula", "architecture", "table") and b.get("evidence"):
+            html_parts.append(evidence_html(b["evidence"], pdf))
     return "\n\n".join(html_parts)
 
 
@@ -414,29 +449,18 @@ def render(data: dict, out: Path, theme: str = "ink", inline: bool = False) -> t
     return render_paper({"original": data}, out, theme=theme, inline=inline)
 
 
-def render_paper(versions: dict[str, dict], out: Path, theme: str = "ink",
-                 inline: bool = False, source_url: str = "", source_pdf: str = "",
-                 doc_url: str = "") -> tuple[Path, str]:
-    """把一个论文的多个版本渲染成单文件 index.html。
-    versions: {version: data}；优先取的默认版本是 "original"。"""
-    theme = theme if theme in THEMES else "ink"
-    themes_css = load_all_themes()
-    out_dir = out
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # 用第一个非空版本作为元信息兜底
-    base = versions.get("original") or next(iter(versions.values()), {})
+def _header(base: dict) -> str:
     meta = base.get("meta", base)
     title = base.get("title", meta.get("title", "Untitled"))
-    subtitle = base.get("subtitle", "")
     authors = base.get("authors", "")
+    if isinstance(authors, list):
+        authors = ", ".join(map(str, authors))
     affiliation = base.get("affiliation", "")
     doi = base.get("doi", "")
     date = base.get("date", "")
     tags = base.get("tags", [])
 
     tag_html = "".join(f'<span class="tag">{html.escape(t)}</span>' for t in tags)
-    sub_html = f'<div class="paper-subtitle">{md(subtitle)}</div>' if subtitle else ""
 
     meta_items = []
     if authors:
@@ -454,17 +478,40 @@ def render_paper(versions: dict[str, dict], out: Path, theme: str = "ink",
     if date:
         meta_items.append(f"<span><strong>解读日期</strong> {html.escape(date)}</span>")
     meta_row = f'<div class="meta">{"".join(meta_items)}</div>' if meta_items else ""
+    subtitle = md(base.get("subtitle", ""))
+    return f"""<header class="paper-header">
+  <div class="eyebrow">Paper Interpretation</div>
+  <h1>{md(title)}</h1>
+  <div class="paper-subtitle">{subtitle}</div>
+  {meta_row}
+  <div class="tags">{tag_html}</div>
+</header>
+<hr class="rule">"""
+
+
+def render_paper(versions: dict[str, dict], out: Path, theme: str = "ink",
+                 inline: bool = False, source_url: str = "", source_pdf: str = "",
+                 doc_url: str = "", preferred: str = "") -> tuple[Path, str]:
+    """把一个论文的多个版本合并为阅读页，允许显式选择默认版本。"""
+    theme = theme if theme in THEMES else "ink"
+    themes_css = load_all_themes()
+    out_dir = out
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    base = versions.get(preferred) or versions.get("original") or next(iter(versions.values()))
+    title = base.get("title", "Untitled")
+    date = base.get("date", "")
 
     # 每个版本一个 data-version-block
     version_names = list(versions.keys())
-    active_version = "original" if "original" in versions else version_names[0]
+    active_version = preferred if preferred in versions else version_names[0]
     version_body_html = []
     for v, vdata in versions.items():
         summary_html = f'<div class="paper-summary">{paras(vdata.get("summary",""))}</div>' if vdata.get("summary") else ""
-        body = render_blocks(vdata.get("blocks", []), out_dir, inline)
+        body = render_blocks(vdata.get("blocks", []), out_dir, inline, source_pdf)
         version_body_html.append(
-            f'<div data-version-block="{v}" style="display:{"" if v == active_version else "none"}">'
-            f'{summary_html}\n{body}</div>'
+            f'<div data-version-block="{html.escape(v)}" style="display:{"" if v == active_version else "none"}">'
+            f'{_header(vdata)}\n{summary_html}\n{body}</div>'
         )
     version_body = "\n".join(version_body_html)
 
@@ -486,7 +533,7 @@ def render_paper(versions: dict[str, dict], out: Path, theme: str = "ink",
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="paper-theme" content="{theme}">
-<meta name="paper-version" content="{active_version}">
+<meta name="paper-version" content="{html.escape(active_version)}">
 <title>{html.escape(title)}</title>
 {KATEX_SCRIPT}
 {styles_html}
@@ -495,13 +542,6 @@ def render_paper(versions: dict[str, dict], out: Path, theme: str = "ink",
 <body>
 {toolbar}
 <div class="wrap">
-<header class="paper-header">
-  <div class="eyebrow">Paper Interpretation</div>
-  <h1>{md(title)}</h1>{sub_html}
-  {meta_row}
-  <div class="tags">{tag_html}</div>
-</header>
-<hr class="rule">
 <main>
 {version_body}
 </main>
@@ -512,8 +552,23 @@ def render_paper(versions: dict[str, dict], out: Path, theme: str = "ink",
 </html>"""
 
     dest = out_dir / "index.html"
-    dest.write_text(html_doc, encoding="utf-8")
-    return dest, str(len(html_doc))
+    write_text(dest, html_doc)
+    return dest, str(len(html_doc.encode("utf-8")))
+
+
+def source_links(versions: dict, pid: str):
+    source_url = next((v["source"] for v in versions.values()
+                       if str(v.get("source", "")).startswith(("http://", "https://"))), "")
+    pdf = f"/source/{pid}.pdf" if any(v.get("source_pdf") for v in versions.values()) else ""
+    return source_url, pdf
+
+
+def publish(pid: str, versions: dict, theme: str, preferred: str = ""):
+    """合并同一论文的版本，不回写其他版本的 JSON。"""
+    version_path(pid, "original")
+    source_url, pdf = source_links(versions, pid)
+    return render_paper(versions, ROOT / "papers" / pid, theme=theme,
+                        source_url=source_url, source_pdf=pdf, preferred=preferred)
 
 
 def main() -> int:
@@ -526,51 +581,31 @@ def main() -> int:
     args = ap.parse_args()
 
     src = Path(args.content)
-    if not src.exists() and not src.suffix:
-        src = ROOT / "content" / f"{src}.json"
-        pid = src.stem
-    else:
-        if not src.exists():
-            print(f"找不到 {src}", file=sys.stderr)
-            return 1
-        pid = src.stem
-
+    pid = src.stem.split("__", 1)[0] if src.suffix == ".json" else args.content
+    try:
+        versions = load_versions(pid)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if src.is_file() and src.suffix == ".json":
+        data = json.loads(src.read_text(encoding="utf-8"))
+        versions[data.get("version") or src.stem.partition("__")[2] or "original"] = data
     if args.version:
-        # 只渲染指定版本
-        vpath = ROOT / "content" / (f"{pid}.json" if args.version == "original" else f"{pid}__{args.version}.json")
-        if not vpath.exists():
-            print(f"找不到版本文件 {vpath}", file=sys.stderr)
-            return 1
-        data = json.loads(vpath.read_text(encoding="utf-8"))
-        theme = args.theme or data.get("theme", "ink")
-        out = Path(args.out) if args.out else ROOT / "papers" / pid
-        dest, size = render(data, out, theme=theme, inline=args.inline_assets)
-        print(f"✓ 已渲染 → {dest}  [{theme}] ({size} bytes)")
-        return 0
-
-    versions = load_versions(pid)
+        if args.version not in versions:
+            ap.error("没有找到指定的版本")
+        versions = {args.version: versions[args.version]}
     if not versions:
-        print(f"没有找到 {pid} 的任何版本 content JSON", file=sys.stderr)
-        return 1
-    theme = args.theme or versions.get("original", {}).get("theme", "ink")
-    base = versions.get("original") or next(iter(versions.values()), {})
-    source_pdf = base.get("source_pdf", "")
+        ap.error(f"没有找到 {pid} 的任何版本")
+    preferred = args.version or ("standard" if "standard" in versions else next(iter(versions)))
+    theme = args.theme or versions[preferred].get("theme", "ink")
     out = Path(args.out) if args.out else ROOT / "papers" / pid
-    if source_pdf and not (out / source_pdf).exists():
-        src_pdf = ROOT / "content" / source_pdf
-        if src_pdf.exists():
-            (out / source_pdf).parent.mkdir(parents=True, exist_ok=True)
-            (out / source_pdf).write_bytes(src_pdf.read_bytes())
-    doc_url = f"/source/{pid}.pdf" if source_pdf else ""
-    src_url = base.get("source", "")
-    if not src_url.startswith("http"):
-        src_url = ""
+    src_url, src_pdf = source_links(versions, pid)
     dest, size = render_paper(versions, out, theme=theme, inline=args.inline_assets,
-                              source_url=src_url,
-                              source_pdf=doc_url, doc_url=doc_url)
-    print(f"✓ 已渲染 → {dest}  [{theme}] · 版本 {list(versions.keys())} ({size} bytes)")
+                              source_url=src_url, source_pdf=src_pdf, preferred=preferred)
+    print(f"已渲染 {dest} [{theme}] · 版本 {list(versions)} ({size} bytes)")
     return 0
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        sys.stdout.reconfigure(encoding="utf-8")
     raise SystemExit(main())

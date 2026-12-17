@@ -21,31 +21,36 @@
   </tr>
 </table>
 
-同一篇解读可在网页右上角即时切换主题与「原版 / 详细」版本，不需要重新生成。
+在同一张阅读页切换主题和已生成的版本。每个版本独立保存，编辑标准版不会修改原版。
 
-## 工作台操作
+## 快速开始
 
-![论文解读工作台](docs/images/workbench.png)
-
-粘贴 arXiv 链接或上传 PDF，选择解读版本、主题和 Agent，点击生成；完成后可直接编辑内容、重新渲染并预览。
-
-## 快速开始（Web 版 · 推荐）
+需要 Python 3.10 或更高版本，以及已在本机配置好的 Codex CLI 或 OpenCode。使用以下命令启动工作台。
 
 ```powershell
-cd paper-framework
+python -m pip install -r requirements.txt
 python scripts/webapp.py --open
 ```
 
-浏览器会打开 `http://127.0.0.1:8000`。整个生成、编辑、预览和论文库管理流程都可以在工作台内完成。
+打开 [论文解读工作台](http://127.0.0.1:8000)，粘贴 arXiv 编号、HTTPS 链接，或上传 PDF。默认使用 **Python 预处理、Codex 和标准解读**。两个后端都支持下列档位。
 
-## 主要能力
+| 版本 | 适合的阅读目标 | 解读结构 | 原文字符预算 |
+|---|---|---|---:|
+| 快速解读 `quick` | 判断是否值得精读 | 3 节，聚焦问题、证据与局限 | 18,000 |
+| 标准解读 `standard` | 理解核心方法 | 6 节，含例子、关键结果和五维模拟审稿 | 60,000 |
+| 科研精读 `deep` | 核对推导与适用边界 | 15 节，含图解、证据、评审与阅读定位 | 120,000 |
 
-- 两套提示词：`original` 用于快速理解，`detailed` 提供 15 节科研级解读与原文证据。
-- 两套主题：`ink` 与 `simona` 可在论文页内即时切换，并记住选择。
-- 两个版本：同一篇论文的「原版 / 详细」解读共用一个入口，互不覆盖。
-- 来源追溯：保留原文链接与本地 PDF 入口，关键判断可附 `evidence`。
-- 浏览器工作台：生成、实时日志、JSON 编辑、渲染、预览和论文库集中在一个页面。
-- 单文件输出：生成的 `papers/<id>/index.html` 可直接双击阅读；图片还可全量内联。
+**Python 预处理**负责下载、提取带页码的正文、筛选图注与裁图。可直接预览原文摘录和候选图。模型根据提供的文本与图注生成结构化解读。程序校验 JSON、章节、页码范围和配图路径，通过后合并各版本并生成网页。若结构不合格，最多自动重试一次。任务结束可查看预处理、模型和总用时。
+
+**智能体探索**保留 Codex 和 OpenCode 的自主检索、工具调用与写盘流程。可选择原版 `original` 或详细版 `detailed` 提示词。收到文件变更且草稿可以解析时，工作台提供只读预览。
+
+### 原文、缓存与限制
+
+- 默认流程支持带可提取文本的 PDF，上限为 64 MiB、500 页。扫描件需先 OCR，或改用探索模式。
+- 原文超出预算时优先选取主体章节、结论、定理和关键图所在页。图注识别或裁图可能遗漏图片。页码校验只能检查范围，重要论断请回到原文复核。评审为 AI 模拟意见。
+- PDF 存在 `content/uploads/`，文字与插图索引按文件内容缓存在 `.cache/parsed/`，不同档位可以复用。arXiv 需要指定修订版时，可在编号后附版本号，例如 `v2`。不同修订版要分开保存时请指定不同论文 ID。
+- 预处理在本机执行，选取的论文文本和图注将传给所选 CLI 配置的模型。请确认材料允许交给该服务。删除论文条目会删除解读与阅读页，保留已缓存的原文与配图。
+- 生成的网页依赖 KaTeX CDN 排版公式。通过工作台访问时可以使用本地 PDF 按钮。
 
 ## 目录
 
@@ -58,100 +63,49 @@ paper-framework/
 ├── content/
 │   ├── schema.md                 # content.json 结构说明（含版本/来源）
 │   ├── <id>.json                 # 一篇论文的原版解读（默认版本）
-│   ├── <id>__detailed.json       # 同一篇论文的详细版（可选）
+│   ├── <id>__<version>.json      # 每个解读档位单独保存
 │   ├── papers.json               # 论文清单（每篇一次，聚合各版本）
 │   ├── uploads/<...>.pdf         # 本地原始 PDF（可被论文页打开）
-│   └── assets/<id>/<version>/    # 各版本论文原图（可选）
+│   └── assets/<id>/              # 按内容摘要命名的原图
 ├── template/
 │   ├── style.css     # 主题 · ink（默认）
 │   └── style.simona.css         # 主题 · simona（复刻原 paper-to-html）
 ├── scripts/
 │   ├── webapp.py     # ★ 浏览器版工作台（生成/编辑/渲染/预览/论文库，无需终端）
 │   ├── generate.py   # 调用 opencode/codex 或手动生成 content.json
+│   ├── pipeline.py   # 预处理、模型调用、校验与发布
+│   ├── paper_source.py # 下载 PDF、缓存、正文选页与裁图
+│   ├── model_runner.py # 使用标准输入向 CLI 传递长文本
+│   ├── reading.py    # 三档提示词与解读结构校验
 │   ├── render.py     # content.json → 自包含 index.html（多主题+多版本+来源）
 │   ├── serve.py      # 独立静态论文库（可选，默认端口 8020）
 │   └── codex_compat.py  # codex 模型目录兼容（补全 cc-switch 缺失字段）
 ├── web/
 │   └── index.html    # Web 工作台前端（单页）
 ├── papers/<id>/      # 渲染产物（含版本间切换）
-└── index.html        # 论文库首页（启动 webapp 或 serve.py 时生成）
+└── index.html        # 独立静态库首页，由 serve.py 生成
 ```
 
-## 快速开始（CLI 版）
+## 命令行
 
-```bash
-cd paper-framework
+```powershell
+# 默认生成标准版并渲染。也可指定 --mode quick 或 --mode deep。
+python scripts/generate.py --paper 2612.27078
+python scripts/generate.py --paper 2612.27078 --mode quick --backend opencode
 
-# 1) 用 opencode 生成 content.json（默认原版提示词）
-python3 scripts/generate.py --paper "https://arxiv.org/abs/2408.06292" \
-    --prompt original --backend opencode
+# 沿用原来的探索提示词。显式指定 --prompt 或 --version 的旧命令也会进入探索流程。
+python scripts/generate.py --pipeline explore --paper "https://arxiv.org/abs/2612.27078" --prompt original --backend codex
+python scripts/generate.py --pipeline explore --paper "https://arxiv.org/abs/2612.27078" --prompt detailed --version detailed --backend opencode
+python scripts/render.py 2612.27078 --theme ink
 
-# 2) 渲染成网页
-python3 scripts/render.py ai-scientist        # → papers/ai-scientist/index.html
-
-# 3) 本地预览 + 构建论文库首页
-python3 scripts/serve.py                      # http://localhost:8020（独立静态版）
+# 手写模板并渲染独立阅读页
+python scripts/generate.py --manual --id my-paper
+python scripts/render.py my-paper --inline-assets
 ```
 
-## 常用用法
+使用 `--id` 指定论文 ID，`--model` 选择模型。已有同 ID 同版本时默认拒绝覆盖，确认重新生成后可使用 `--force`。原版保存在 `content/<id>.json`，其他版本保存在 `content/<id>__<version>.json`。在网页里可以按版本编辑、保存和重渲染。
 
-### 用 codex 生成
-
-```bash
-python3 scripts/generate.py --paper "https://arxiv.org/abs/xxxx.xxxxx" \
-    --prompt detailed --backend codex
-```
-
-### 手动生成内容
-
-```bash
-python3 scripts/generate.py --manual --id my-paper
-# 编辑 content/my-paper.json（模板含注释与示例），然后：
-python3 scripts/render.py my-paper
-```
-
-### 详细版 + 证据可追溯
-
-```bash
-python3 scripts/generate.py --paper /path/to/paper.pdf --prompt detailed --backend opencode
-```
-
-`detailed` 版会在每个关键判断后附 `evidence` 字段，渲染成灰色「原文依据」小注，
-把解读升级为 **AI 解读 + 证据可追溯**。
-
-### 完全单文件（图片转 base64，可离线/邮寄）
-
-```bash
-python3 scripts/render.py ai-scientist --inline-assets
-```
-
-### 切换主题 / 版本 / 打开原文
-
-```bash
-python3 scripts/render.py ai-scientist                     # 默认 ink
-python3 scripts/render.py ai-scientist --theme simona      # 原版 simona 主题
-```
-
-主题优先级：命令行 `--theme` > `content.json` 的 `theme` 字段 > 默认 `ink`。
-
-> 渲染产物会内嵌全部主题 + 全部版本，论文页右上角浮动栏可：
-> - **切换主题**（`ink`/`simona`，即时生效，无需重新渲染）
-> - **切换版本**（存在 `<id>__detailed.json` 时显示「原版/详细」）
-> - **打开原文**（`source` 网址 → 原文 ↩）或 **本地 PDF**（`source_pdf` → PDF ↩）
-> - 点击 `▾` **收起/展开**工具栏（记住选择，localStorage）
-
-## 提示词工具函数
-
-`generate.py` 骨架：
-
-| 参数 | 说明 |
-|------|------|
-| `--paper` | arXiv 链接或本地 PDF |
-| `--prompt` | `original` / `detailed` |
-| `--backend` | `opencode` / `codex` / `manual` |
-| `--id` | 强制指定目录名（默认从论文推断） |
-| `--manual` | 仅生成 content 模板 |
-| `--model` | 指定模型（默认用 Agent 配置） |
+可用 `python -m unittest discover -s tests -v` 运行离线回归测试，无须调用真实模型。
 
 ## 语义组件速查（`content.json` 的 `blocks`）
 
@@ -173,15 +127,12 @@ python3 scripts/render.py ai-scientist --theme simona      # 原版 simona 主�
 
 完整说明见 `content/schema.md`。
 
-## 依赖
+更详细的调用约定见 [AGENTS-usage.md](AGENTS-usage.md)。
 
-- Python 3（无第三方包，用标准库）
-- 可选：`opencode` / `codex` 命令行（用于自动生成）
-
-## codex 兼容说明
+## Codex 探索模式兼容说明
 
 若 codex 启动报 `failed to parse model_catalog_json ... missing field base_instructions`（常见于 `cc-switch`
-写的模型目录缺字段），本框架启动时（`webapp.py` 或 `generate.py` 任一 codex 调用）会自动：
+写的模型目录缺字段），框架会为两种流程生成兼容副本。下面列出探索模式的具体行为。
 1. 从 `~/.codex/cc-switch-model-catalog.json` 读出并**补齐缺失字段**，写一份副本到 `.cache/`（不改动原文件）；
 2. 通过 `-c model_catalog_json=<副本>` 传给 codex；
 3. 以 `codex exec ... --json` 运行，输出 JSONL 事件流，框架据此展示 🧠 思考 / `$ 命令` / ⚠ 出错等实时日志；

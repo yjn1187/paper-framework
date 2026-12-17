@@ -6,7 +6,7 @@ webapp.py —— 浏览器版论文解读工作台
     python3 scripts/webapp.py [--port 8000] [--open]
 
 功能（全部在浏览器操作，无需终端命令）:
-    - 输入 arXiv 链接 / 上传 PDF → 选择提示词(原版/详细) + 主题(ink/simona) → 生成
+    - 默认使用 Python 预处理和标准解读，可切换档位或沿用智能体探索
     - 实时日志流（正在生成时轮询）
     - 内嵌 JSON 编辑器：生成后可直接改内容，改完即渲染
     - 论文库列表 + 单篇预览
@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -34,6 +34,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import generate as GEN  # noqa: E402
 import render as REND  # noqa: E402
 import codex_compat  # noqa: E402
+import model_runner
+import pipeline
+import reading
 import serve as SVR  # noqa: E402
 
 CONTENT = ROOT / "content"
@@ -49,6 +52,8 @@ JOBS: dict[str, dict] = {}
 TASKS_ORDER: list[str] = []
 
 THEMES = ("ink", "simona")
+JOB_LOCK = threading.Lock()
+app.config["MAX_CONTENT_LENGTH"] = 65 * 1024 * 1024
 
 
 # ---------- 生成任务（后台线程） ----------
@@ -60,14 +65,21 @@ def _job_log(job, msg):
 
 def run_generation_job(job: dict, paper: str, backend: str, prompt_variant: str,
                        pid: str, model: str | None, attach_files: list[str], version: str = "original"):
-    # 记录启动前已有的 content/*.json，便于检测 agent 自己写入的文件
     try:
+        target = CONTENT / REND.version_path(pid, version).name
+        previous = target.stat().st_mtime_ns if target.exists() else None
+        job.update(stage="Agent 正在探索原文", progress=15)
         _job_log(job, f"开始生成：{prompt_variant} 提示词，backend={backend}")
         prompt = GEN.load_prompt(prompt_variant)
+        if paper.startswith("uploads/"):
+            upload = (CONTENT / paper).resolve()
+            if not upload.is_relative_to(UPLOADS.resolve()) or not upload.is_file():
+                raise ValueError("未找到上传的 PDF，请重新上传。")
+            paper = str(upload)
         msg = GEN.build_message(prompt, paper, pid, version)
 
         if backend == "opencode":
-            cmd = ["opencode", "run", msg, "--format", "json", "--dir", str(ROOT)]
+            cmd = [*model_runner.resolve_opencode(), "run", msg, "--format", "json", "--dir", str(ROOT)]
             for f in attach_files:
                 cmd += ["--file", f]
             if model:
@@ -91,6 +103,15 @@ def run_generation_job(job: dict, paper: str, backend: str, prompt_variant: str,
                 short = readable(line)
                 if short:
                     _job_log(job, short[:1000] + "…" if len(short) > 1000 else short)
+                if "file_change" in line or "tool_use" in line or "file_write" in line:
+                    try:
+                        if target.stat().st_mtime_ns != previous:
+                            draft = json.loads(target.read_text(encoding="utf-8"))
+                            if not _is_stub(draft):
+                                job.update(preview=draft, preview_label="预览草稿", progress=78,
+                                           stage="已生成草稿，等待 Agent 完成")
+                    except (OSError, ValueError):
+                        pass
         job["full_log"] = text.strip()[-20000:]
         if proc.returncode != 0:
             _job_log(job, f"⚠ 进程退出码 {proc.returncode}（见上方输出，可能是 Agent 配置/工具问题）")
@@ -107,35 +128,21 @@ def run_generation_job(job: dict, paper: str, backend: str, prompt_variant: str,
             # 回退：从全文抽
             data = GEN._extract_json(text)
 
-        # 本次任务的目标文件（版本化）
-        target = CONTENT / (f"{pid}.json" if version == "original" else f"{pid}__{version}.json")
-
         # 优先：Agent 已把目标文件写盘且非模板
         best = None
-        if not data:
-            if target.exists():
-                try:
-                    cand = json.loads(target.read_text(encoding="utf-8"))
-                    if not _is_stub(cand):
-                        best = cand
-                except Exception:
-                    best = None
+        if target.exists() and target.stat().st_mtime_ns != previous:
+            try:
+                cand = json.loads(target.read_text(encoding="utf-8"))
+                if not _is_stub(cand):
+                    best = cand
+            except (OSError, ValueError):
+                pass
 
-        if best is not None:
-            # 读盘得到的，改一下版本标记即可
-            best.setdefault("id", pid)
-            best["version"] = version
-            best.setdefault("date", datetime.now().strftime("%Y-%m-%d"))
-            target.write_text(json.dumps(best, ensure_ascii=False, indent=2), encoding="utf-8")
-            _job_log(job, f"✓ 解读 (版本 {version}) 已写入 {target.name}")
-            job["pid"] = pid
-            job["version"] = version
-        elif data:
-            obj = json.loads(data)
-            obj.setdefault("id", pid)
-            obj.setdefault("version", version)
+        obj = best if best is not None else json.loads(data) if data else None
+        if isinstance(obj, dict) and obj.get("title") and not obj.get("type"):
             obj.setdefault("date", datetime.now().strftime("%Y-%m-%d"))
-            target.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            obj.update(id=pid, version=version)
+            REND.write_text(target, json.dumps(obj, ensure_ascii=False, indent=2))
             _job_log(job, f"✓ 解读 (版本 {version}) 已写入 {target}")
             job["pid"] = pid
             job["version"] = version
@@ -149,6 +156,10 @@ def run_generation_job(job: dict, paper: str, backend: str, prompt_variant: str,
             return
 
         # 若使用了标记，把 id/theme 规范化后回写（可选）
+        if job.get("publish"):
+            with pipeline.PUBLISH_LOCK:
+                REND.publish(pid, REND.load_versions(pid), job["theme"], version)
+            job["rendered"] = True
         job["status"] = "done"
     except Exception as e:  # noqa: BLE001
         _job_log(job, f"生成异常：{e}")
@@ -265,6 +276,11 @@ def _codex_readable(line: str) -> str:
             if status in ("failed", "error") or exit_code not in (0, None):
                 return f"⚠ 命令退出码 {exit_code}：{desc}"
             return f"├ 执行命令{('  '+desc) if desc else ''}"
+        if it == "web_search":
+            return "已查阅网页或原文"
+        if it == "file_change":
+            files = [Path(c.get("path", "")).name for c in item.get("changes", [])]
+            return "✎ 文件变更 " + "、".join(files)
         if it == "file_write" or it == "patch":
             path = item.get("path") or item.get("file_path") or ""
             return f"✎ 写文件 {path}"
@@ -307,17 +323,36 @@ def _assistant_text(backend: str, text: str) -> str:
         return _codex_assistant_text(text) or text
     return text
 
-def start_job(paper: str, backend: str, prompt_variant: str, pid: str,
-              model: str | None, attach_files: list[str], version: str = "original") -> str:
+def start_job(paper, backend, prompt_variant, pid, model, version, flow, theme, force):
     jid = uuid.uuid4().hex[:12]
-    job = {"id": jid, "status": "running", "log": [], "pid": None, "version": version,
-           "prompt": prompt_variant, "started": time.time(), "updated": time.time()}
+    job = {"id": jid, "status": "running", "log": [], "pid": pid, "version": version,
+           "started": time.monotonic(), "stage": "准备中", "progress": 1, "theme": theme, "publish": True}
     JOBS[jid] = job
     TASKS_ORDER.append(jid)
-    t = threading.Thread(target=run_generation_job,
-                         args=(job, paper, backend, prompt_variant, pid, model, attach_files, version),
-                         daemon=True)
-    t.start()
+
+    def run():
+        try:
+            if flow == "prepared":
+                job["metrics"] = pipeline.generate(
+                    paper, pid, version, backend, model, theme, force=force,
+                    log=lambda msg: _job_log(job, msg),
+                    progress=lambda name, pct: job.update(stage=name, progress=pct),
+                    preview=lambda doc, label: job.update(preview=doc, preview_label=label))
+                job.update(status="done", rendered=True)
+            else:
+                run_generation_job(job, paper, backend, prompt_variant, pid, model, [], version)
+        except Exception as exc:
+            _job_log(job, f"生成失败，{exc}")
+            job["status"] = "error"
+        finally:
+            job["elapsed"] = round(time.monotonic() - job["started"], 2)
+            job.pop("preview", None)
+            if job["status"] == "done":
+                job.update(progress=100, stage="生成完成")
+            else:
+                job.update(stage="生成失败")
+
+    threading.Thread(target=run, daemon=True).start()
     return jid
 
 
@@ -337,54 +372,84 @@ def library():
     return html
 
 
+@app.errorhandler(ValueError)
+def invalid_request(error):
+    return jsonify(error=str(error)), 400
+
+
 @app.post("/api/generate")
 def api_generate():
     payload = request.get_json(silent=True) or {}
     paper = (payload.get("paper") or "").strip()
-    backend = (payload.get("backend") or "opencode").strip().lower()
-    prompt_variant = (payload.get("prompt") or "original").strip().lower()
-    version = (payload.get("version") or prompt_variant).strip().lower() or "original"
-    model = payload.get("model") or None
-    pid = (payload.get("id") or "").strip().lower() or None
-
+    backend = (payload.get("backend") or "codex").strip().lower()
+    # 旧客户端只发 prompt/version，保留原来的探索行为。
+    legacy = ("prompt" in payload or "version" in payload) and "mode" not in payload
+    flow = payload.get("pipeline") or ("explore" if legacy else "prepared")
+    theme = payload.get("theme", "ink")
+    prompt = payload.get("prompt") or "original"
+    if flow not in ("prepared", "explore") or theme not in THEMES:
+        return jsonify(error="未知生成方式或主题"), 400
+    if flow == "prepared":
+        version = payload.get("mode") or "standard"
+        if version not in reading.MODES:
+            return jsonify(error="未知解读模式"), 400
+    else:
+        if prompt not in ("original", "detailed"):
+            return jsonify(error="未知提示词"), 400
+        version = payload.get("version") or prompt
     if backend not in ("opencode", "codex"):
-        return jsonify({"error": f"unsupported backend: {backend}"}), 400
+        return jsonify(error="未知模型后端"), 400
     if not paper:
-        return jsonify({"error": "请填写 arXiv 链接或本地 PDF 路径"}), 400
+        return jsonify(error="请填写 arXiv 链接、编号或本地 PDF 路径"), 400
     available, note = GEN.backend_available(backend)
     if not available:
-        return jsonify({"error": note}), 400
+        return jsonify(error=note), 400
 
-    pid = pid or GEN.guess_id(paper)
-    # 版本文件：<pid>.json (original 默认) 或 <pid>__<version>.json
-    version_file = CONTENT / (f"{pid}.json" if version == "original" else f"{pid}__{version}.json")
-    # 若该版本已存在，防覆盖；除非 force
-    if version_file.exists() and not payload.get("force"):
-        return jsonify({"error": f"已存在 {pid} 的「{version}」版本，请换 version 或先删除"}), 409
-
-    jid = start_job(paper, backend, prompt_variant, pid, model, [], version=version)
-    return jsonify({"jid": jid, "pid": pid, "version": version})
+    pid = (payload.get("id") or "").strip().lower() or GEN.guess_id(paper)
+    version_file = REND.version_path(pid, version)
+    force = payload.get("force") is True
+    with JOB_LOCK:
+        if any(j["pid"] == pid and j["status"] == "running" for j in JOBS.values()):
+            return jsonify(error="这篇论文正在生成，请稍后再试。"), 409
+        if version_file.exists() and not force:
+            return jsonify(error=f"已存在 {pid} 的此版本，可在论文库查看，或更换解读档位、论文 ID。"), 409
+        jid = start_job(paper, backend, prompt, pid, payload.get("model"), version, flow, theme, force)
+    return jsonify(jid=jid, pid=pid, version=version)
 
 
 @app.get("/api/jobs/<jid>")
 def api_job(jid):
     job = JOBS.get(jid)
     if not job:
-        return jsonify({"error": "job not found"}), 404
+        return jsonify(error="job not found"), 404
     return jsonify({
-        "id": jid, "status": job["status"], "pid": job["pid"], "version": job.get("version"),
+        "id": jid, "status": job["status"], "pid": job["pid"], "version": job["version"],
         "log": job["log"], "raw": job.get("raw"), "stub": job.get("stub", False),
-        "full": job.get("full_log", ""),
+        "full": job.get("full_log", ""), "metrics": job.get("metrics"),
+        "stage": job["stage"], "progress": job["progress"], "draft": bool(job.get("preview")),
+        "preview_label": job.get("preview_label"), "rendered": job.get("rendered", False),
+        "elapsed": job.get("elapsed", round(time.monotonic() - job["started"], 2)),
     })
+
+
+@app.get("/api/jobs/<jid>/preview")
+def draft_preview(jid):
+    job = JOBS.get(jid) or {}
+    draft = job.get("preview")
+    if not draft:
+        return jsonify(error="暂无草稿"), 404
+    with tempfile.TemporaryDirectory(prefix="reading-preview-") as tmp:
+        path, _ = REND.render_paper({job["version"]: draft}, Path(tmp), theme=job["theme"], inline=True)
+        return path.read_text(encoding="utf-8"), {"Cache-Control": "no-store"}
 
 
 @app.get("/api/backends")
 def api_backends():
-    ok_codex, note = codex_compat.codex_available()
-    return jsonify({
-        "opencode": {"available": True},
-        "codex": {"available": ok_codex, "note": note},
-    })
+    result = {}
+    for backend in ("opencode", "codex"):
+        available, note = GEN.backend_available(backend)
+        result[backend] = {"available": available, "note": note}
+    return jsonify(result)
 
 
 @app.get("/api/papers")
@@ -427,7 +492,8 @@ def api_papers():
 
 @app.get("/api/papers/<pid>")
 def api_paper(pid):
-    f = CONTENT / f"{pid}.json"
+    version = request.args.get("version") or next(iter(REND.load_versions(pid)), "original")
+    f = REND.version_path(pid, version)
     if not f.exists():
         return jsonify({"error": "not found"}), 404
     return jsonify(json.loads(f.read_text(encoding="utf-8")))
@@ -440,17 +506,21 @@ def api_save_paper(pid):
         return jsonify({"error": "content must be a JSON object"}), 400
     if not isinstance(payload.get("title"), str) or not isinstance(payload.get("blocks"), list):
         return jsonify({"error": "content 缺少 title(字符串) 或 blocks(数组)"}), 400
-    payload.setdefault("id", pid)
-    f = CONTENT / f"{pid}.json"
-    f.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    version = request.args.get("version") or "original"
+    with pipeline.PUBLISH_LOCK:
+        REND.put_version(pid, version, payload)
     return jsonify({"ok": True})
 
 
 @app.delete("/api/papers/<pid>")
 def api_delete_paper(pid):
     removed = []
-    # 删除该 id 的所有版本与元信息
-    for f in CONTENT.glob(f"{pid}*.json"):
+    REND.version_path(pid, "original")
+    if any(j["pid"] == pid and j["status"] == "running" for j in JOBS.copy().values()):
+        return jsonify(error="请等当前任务结束后再删除"), 409
+    for f in [CONTENT / f"{pid}.json", *CONTENT.glob(f"{pid}__*.json")]:
+        if not f.is_file():
+            continue
         if f.name == "papers.json":
             continue
         f.unlink()
@@ -469,30 +539,15 @@ def api_render():
     theme = (payload.get("theme") or "ink").strip().lower()
     if theme not in THEMES:
         theme = "ink"
-    versions = REND.load_versions(pid)
-    if not versions:
-        return jsonify({"error": "content not found"}), 404
-    # 记录主题到各版本（后续渲染一致）
-    for v, data in versions.items():
-        if isinstance(data, dict):
-            data["theme"] = theme
-            REND.put_version(pid, v, data)
-    out = PAPERS / pid
-    base = versions.get("original") or next(iter(versions.values()), {})
-    source_pdf = base.get("source_pdf", "")
-    if source_pdf:
-        src_pdf = CONTENT / source_pdf
-        if src_pdf.exists():
-            (out / source_pdf).parent.mkdir(parents=True, exist_ok=True)
-            (out / source_pdf).write_bytes(src_pdf.read_bytes())
-    doc_url = f"/source/{pid}.pdf" if source_pdf else ""
-    src_url = base.get("source", "")
-    if not src_url.startswith("http"):
-        src_url = ""
     try:
-        dest, size = REND.render_paper(versions, out, theme=theme,
-                                       source_url=src_url, source_pdf=doc_url,
-                                       doc_url=doc_url)
+        with pipeline.PUBLISH_LOCK:
+            versions = REND.load_versions(pid)
+            if not versions:
+                return jsonify({"error": "content not found"}), 404
+            version = payload.get("version") or next(iter(versions))
+            if version not in versions:
+                return jsonify(error="没有这个版本"), 404
+            dest, size = REND.publish(pid, versions, theme, version)
     except Exception as e:  # noqa: BLE001
         return jsonify({"error": f"渲染失败：{e}"}), 400
     return jsonify({"ok": True, "html": f"papers/{pid}/index.html",
@@ -513,7 +568,10 @@ def api_upload():
     if not file or not file.filename:
         return jsonify({"error": "no file"}), 400
     pid = GEN.guess_id(file.filename)
-    safe = pid + Path(file.filename).suffix.lower()
+    if not file.filename.lower().endswith(".pdf") or b"%PDF-" not in file.stream.read(1024):
+        return jsonify(error="请选择有效的 PDF 文件"), 400
+    file.stream.seek(0)
+    safe = f"{pid}-{uuid.uuid4().hex[:10]}.pdf"
     dest = UPLOADS / safe
     file.save(dest)
     return jsonify({"ok": True, "path": f"uploads/{safe}", "pid": pid,
@@ -526,7 +584,7 @@ def api_new():
     pid = (payload.get("id") or "").strip().lower()
     if not pid:
         pid = datetime.now().strftime("%Y%m%d%H%M")
-    f = CONTENT / f"{pid}.json"
+    f = REND.version_path(pid, "original")
     if f.exists():
         return jsonify({"error": "exists"}), 409
     GEN.make_manual_template(f)
@@ -542,23 +600,17 @@ def papers_static(sub):
 # 原始 PDF 伺服（论文页「PDF ↩」链接）
 @app.get("/source/<pid>.pdf")
 def source_pdf(pid):
-    # 优先 content/<pid>/…，其次 content/uploads/<pdf>
-    for cand in (CONTENT / "uploads" / f"{pid}.pdf",
-                 CONTENT / f"{pid}.pdf",
-                 CONTENT / "uploads" / f"{pid}.pdf"):
-        if cand.exists():
+    versions = REND.load_versions(pid)
+    for data in versions.values():
+        relative = data.get("source_pdf")
+        if relative:
+            cand = (CONTENT / relative).resolve()
+            if cand.is_relative_to(CONTENT) and cand.suffix.lower() == ".pdf" and cand.is_file():
+                return send_file(cand, mimetype="application/pdf")
+    for cand in (UPLOADS / f"{pid}.pdf", CONTENT / f"{pid}.pdf"):
+        if cand.is_file():
             return send_file(cand, mimetype="application/pdf")
-    # 兜底：从任意 version/meta 里读 source_pdf
-    data = REND.load_versions(pid)
-    src_pdf = ""
-    if data:
-        base = data.get("original") or next(iter(data.values()), {})
-        src_pdf = base.get("source_pdf", "")
-    if src_pdf:
-        cand = CONTENT / src_pdf
-        if cand.exists():
-            return send_file(cand, mimetype="application/pdf")
-    return jsonify({"error": "未找到原始 PDF"}), 404
+    return jsonify(error="未找到原始 PDF"), 404
 
 
 def main():
@@ -567,10 +619,9 @@ def main():
     ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     args = ap.parse_args()
     url = f"http://127.0.0.1:{args.port}"
-    # 启动即内建静态论文库（生成 content/papers.json + 根 index.html）
+    # 工作台动态生成 /library，不把用户论文清单写进受版本控制的根 index.html。
     try:
         papers = SVR.build_library()
-        SVR.build_index(papers)
         print(f"✓ 论文库链接：{url}/library（含 {len(papers)} 篇）")
     except Exception as e:  # noqa: BLE001
         print(f"⚠ 构建论文库索引失败：{e}")
@@ -582,4 +633,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     main()

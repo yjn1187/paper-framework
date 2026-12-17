@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-generate.py —— 生成论文解读 content.json（opencode / codex / 手动导入 三选一）
+generate.py —— 默认预处理 PDF、调用 Codex 撰写解读并渲染，也支持探索和手动导入。
 
 用法:
+    python3 scripts/generate.py --paper <arXiv编号或PDF> --mode standard
     python3 scripts/generate.py --paper <arxiv链接或PDF> --prompt original --backend opencode
     python3 scripts/generate.py --paper <...> --prompt detailed  --backend codex
     python3 scripts/generate.py --manual --id my-paper-file        # 手动：只生成内容模板
@@ -15,13 +16,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
 import codex_compat  # noqa: E402
+import model_runner
+import paper_source
+import render
 
 ROOT = Path(__file__).resolve().parent.parent
 PROMPTS = ROOT / "prompts"
@@ -33,8 +36,11 @@ BACKENDS = ("opencode", "codex", "manual")
 def backend_available(backend: str) -> tuple[bool, str]:
     if backend == "codex":
         return codex_compat.codex_available()
-    if backend != "manual" and shutil.which(backend) is None:
-        return False, f"未找到可执行文件：{backend}"
+    if backend == "opencode":
+        try:
+            model_runner.resolve_opencode()
+        except FileNotFoundError as exc:
+            return False, str(exc)
     return True, ""
 
 
@@ -67,12 +73,12 @@ def guess_id(paper: str) -> str:
     """从 arXiv 或文件名生成一个目录名。"""
     paper = paper.strip()
     import re
-    m = re.search(r"arxiv\.org/abs/([0-9.]+)", paper)
-    if m:
-        return m.group(1)
-    m = re.search(r"arxiv\.org/pdf/([0-9.]+)", paper)
-    if m:
-        return m.group(1)
+    try:
+        identifier = paper_source.arxiv_id(paper)
+    except ValueError:
+        identifier = None
+    if identifier:
+        return re.sub(r"v\d+$", "", identifier.replace("/", "-")).lower()
     name = Path(paper.split("?")[0]).stem
     name = re.sub(r"[^a-zA-Z0-9]+", "-", name).strip("-").lower()
     return name or datetime.now().strftime("%Y%m%d%H%M")
@@ -87,10 +93,13 @@ def run_backend(backend: str, prompt: str, paper: str, out_path: Path, model: st
     msg = build_message(prompt, paper, pid, version)
     before = {f.name for f in CONTENT.glob("*.json")}
     if backend == "opencode":
-        cmd = ["opencode", "run", msg, "--format", "json", "--dir", str(ROOT)]
+        cmd = [*model_runner.resolve_opencode(), "run", msg, "--format", "json", "--dir", str(ROOT)]
         if model:
             cmd += ["--model", model]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=None)
+        proc = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+        if proc.returncode:
+            print(f"OpenCode 退出码 {proc.returncode}", file=sys.stderr)
+            return False
         text = _opencode_assistant_text(proc.stdout) or proc.stdout
     elif backend == "codex":
         cmd = codex_compat.codex_cmd([msg])
@@ -248,16 +257,23 @@ def make_manual_template(out_path: Path):
 def main():
     ap = argparse.ArgumentParser(description="生成论文解读 content.json")
     ap.add_argument("--paper", help="arXiv 链接或本地 PDF 路径")
-    ap.add_argument("--prompt", choices=("original", "detailed"), default="original",
-                    help="提示词版本：原版 / 详细")
-    ap.add_argument("--backend", choices=BACKENDS, default="opencode",
+    ap.add_argument("--pipeline", choices=("prepared", "explore"), help="默认 Python 预处理，explore 让 Agent 自行探索")
+    ap.add_argument("--mode", choices=tuple(model_runner.EFFORT), help="预处理档位，默认 standard")
+    ap.add_argument("--force", action="store_true", help="允许重新生成同一版本")
+    ap.add_argument("--prompt", choices=("original", "detailed"), help="探索模式的原版 / 详细提示词")
+    ap.add_argument("--backend", choices=BACKENDS, default="codex",
                     help="用哪个 Agent 生成")
     ap.add_argument("--id", help="强制指定目录名（默认从论文推断）")
     ap.add_argument("--model", help="模型（如 openai/gpt-4o，默认用 Agent 配置）")
-    ap.add_argument("--version", default="original",
+    ap.add_argument("--version",
                     help="版本名：original（默认）/ detailed 等，写盘为 <id>__<version>.json")
     ap.add_argument("--manual", action="store_true", help="手动导入：仅生成 content 模板")
     args = ap.parse_args()
+    args.manual = args.manual or args.backend == "manual"
+    flow = args.pipeline or ("explore" if args.prompt or args.version else "prepared")
+    if not args.manual and ((flow == "prepared" and (args.version or args.prompt))
+                            or (flow == "explore" and args.mode)):
+        ap.error("--prompt / --version 用于探索模式，--mode 用于预处理模式，不能混用。")
 
     # 校验 agent 可用
     if not args.manual:
@@ -271,14 +287,29 @@ def main():
 
     pid = args.id or guess_id(args.paper or "paper")
 
+    version = (args.version or "original") if args.manual or flow == "explore" else (args.mode or "standard")
+    try:
+        out_path = render.version_path(pid, version)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if out_path.exists() and not args.force:
+        ap.error(f"{out_path.name} 已存在，换一个 ID 或使用 --force 重新生成。")
     if args.manual:
-        out_path = CONTENT / (f"{pid}.json" if args.version == "original" else f"{pid}__{args.version}.json")
         make_manual_template(out_path)
         return 0
 
-    out_path = CONTENT / (f"{pid}.json" if args.version == "original" else f"{pid}__{args.version}.json")
-    prompt = load_prompt(args.prompt)
-    ok = run_backend(args.backend, prompt, args.paper, out_path, args.model, version=args.version)
+    if flow == "prepared":
+        import pipeline
+        try:
+            pipeline.generate(args.paper, pid, version, args.backend, args.model, force=args.force,
+                              log=lambda msg: print(msg, flush=True))
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"生成失败，{exc}", file=sys.stderr)
+            return 1
+        print(f"已渲染 → {ROOT / 'papers' / pid / 'index.html'}")
+        return 0
+    prompt = load_prompt(args.prompt or "original")
+    ok = run_backend(args.backend, prompt, args.paper, out_path, args.model, version=version)
     if not ok:
         print("生成失败，脚本已尽力。", file=sys.stderr)
         return 1

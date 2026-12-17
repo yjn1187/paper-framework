@@ -1,7 +1,17 @@
 # opencode & codex 使用详解（paper-framework）
 
-本文说明本框架**实际使用** `opencode` 和 `codex` 的命令、提示词与数据解析方式，帮助你理解
-「给一篇论文，网页/CLI 是怎么调用 Agent 生成解读的」。所有命令与参数均与 `scripts/*.py` 中的实现一致。
+## 默认流程与探索流程
+
+网页和命令行默认使用 `prepared`。在同一篇论文下，`quick`、`standard`、`deep` 分别对应三节、六节和十五节解读。调用顺序如下。
+
+1. `paper_source.prepare_source` 复用已下载的 PDF，按内容摘要缓存各页文本与插图位置。先筛选原文，再切出可供阅读的图。图号与路径由程序关联。
+2. `reading.build_prompt` 组织按档位选择的原文、页码、图注和任务要求。`model_runner.complete` 在独立临时目录启动本机 CLI，从标准输入传递 UTF-8 内容，避免 Windows 命令行长度限制。
+3. Codex 使用 `exec --ephemeral --skip-git-repo-check --sandbox read-only --json -`，按档位请求 low、medium、high 推理强度，本次调用关闭网页搜索、Shell、应用和插件等功能。OpenCode 使用 `run --format json`，仅对子进程设置拒绝工具调用的权限配置。两者都使用各自已有的登录与模型配置。
+4. 程序只提取最终文本。`reading.parse_reading` 检查 JSON 结构、章节、结尾、模拟评审和引用页码范围，过滤无效配图，补齐 ID、版本、来源及日期。若校验失败，仅重试一次。校验通过后 `pipeline.generate` 调用渲染器合并版本，并单独保存当前版本 JSON。
+
+网页接口 `POST /api/generate` 至少需要 `paper`，可选 `backend`、`model`、`theme`、`id`。使用 `pipeline=prepared` 时可指定 `mode`，默认 `standard`。使用 `pipeline=explore` 时指定 `prompt` 和 `version`。旧客户端只发送 `prompt` 的请求沿用探索流程。轮询 `GET /api/jobs/<jid>` 可读取阶段、经过秒数和完成后的统计。若 `draft` 为真，可从 `GET /api/jobs/<jid>/preview` 读取原文摘录或可用的草稿。
+
+下文详述保留的 **智能体探索** 调用方式。探索流程会让 Agent 自行寻找原文、调用工具和写出内容。
 
 ---
 
@@ -30,7 +40,7 @@
 
 ## 1. 启动 Agent 的两种方式
 
-框架里所有 Agent 调用都通过 **`subprocess.Popen`**（webapp）或 **`subprocess.run`**（CLI）执行，
+探索流程通过 **`subprocess.Popen`**（webapp）或 **`subprocess.run`**（CLI）执行，
 不进入交互式界面。
 
 ### Web 工作台（`scripts/webapp.py`）

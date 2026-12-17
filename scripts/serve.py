@@ -20,6 +20,7 @@ import json
 import socketserver
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTENT = ROOT / "content"
@@ -51,6 +52,8 @@ input[type=search]{flex:1;min-width:220px;padding:.65rem 1rem;border:1px solid v
 .card .vbadge{font-size:.68rem;padding:.12rem .42rem;border-radius:6px;font-weight:700;margin-left:.25rem}
 .card .vbadge.v-original{background:#eef3f8;color:#2f5d8a}
 .card .vbadge.v-detailed{background:#ede9fe;color:#7c3aed}
+.card .vbadge.v-standard,.card .vbadge.v-quick{background:#edf5ed;color:#326342}
+.card .vbadge.v-deep{background:#f9ece8;color:#9f391d}
 .empty{color:var(--faint);text-align:center;padding:3rem 0;font-size:.95rem}
 .footer{color:var(--faint);font-size:.8rem;margin-top:3rem;text-align:center}
 </style>
@@ -67,6 +70,7 @@ input[type=search]{flex:1;min-width:220px;padding:.65rem 1rem;border:1px solid v
 <div class="footer">paper-framework · 证据可追溯 · <span id="n"></span> 篇</div>
 <script>
 const PAPERS = __PAPERS__;
+const versionNames = {original:'原版',detailed:'详细版',quick:'快速解读',standard:'标准解读',deep:'科研精读'};
 const allTags = [...new Set(PAPERS.flatMap(p=>p.tags||[]))].sort();
 let active = "全部";
 function draw(){
@@ -77,14 +81,25 @@ function draw(){
     return tagOk && (!q||hay.includes(q));
   });
   const g=document.getElementById('grid');
-  g.innerHTML=list.map(p=>`<a class=card href="${p.url}"><div class=icon>${p.icon||'📄'}</div><h3>${esh(p.title)}</h3><div class=meta>${esh(p.meta||'')}</div><div class=tags>${(p.versions||[]).map(v=>`<span class="vbadge v-${v}">${v==='detailed'?'详细':v==='original'?'原版':v}</span>`).join('')}${(p.tags||[]).map(t=>`<span class=tag>${esh(t)}</span>`).join('')}</div></a>`).join('');
+  g.innerHTML=list.map(p=>{
+    const versions = (p.versions||[]).map(v=>`<span class="vbadge v-${encodeURIComponent(v)}">${esh(versionNames[v] || v)}</span>`).join('');
+    const path = location.pathname==='/library/' ? '../'+p.url : p.url;
+    return `<a class=card href="${path}"><div class=icon>${esh(p.icon||'📄')}</div><h3>${esh(p.title)}</h3><div class=meta>${esh(p.meta||'')}</div><div class=tags>${versions}${(p.tags||[]).map(t=>`<span class=tag>${esh(t)}</span>`).join('')}</div></a>`;
+  }).join('');
   document.getElementById('empty').style.display=list.length?'none':'block';
   document.getElementById('n').textContent=list.length;
 }
 function esh(s){const d=document.createElement('div');d.textContent=s||'';return d.innerHTML}
 function drawFilters(){
   const f=document.getElementById('filters');
-  f.innerHTML=["全部",...allTags].map(t=>`<button class="chip${t===active?' active':''}" onclick="active='${t}';drawFilters();draw()">${esh(t)}</button>`).join('');
+  f.replaceChildren();
+  for(const tag of ["全部",...allTags]){
+    const button=document.createElement('button');
+    button.className='chip'+(tag===active ? ' active' : '');
+    button.textContent=tag;
+    button.onclick=()=>{active=tag;drawFilters();draw()};
+    f.appendChild(button);
+  }
 }
 drawFilters();draw();
 </script>
@@ -111,7 +126,7 @@ def build_library() -> list[dict]:
                 "id": pid,
                 "title": data.get("title", pid),
                 "meta": data.get("subtitle", "") or data.get("source", ""),
-                "url": f"papers/{pid}/index.html",
+                "url": f"papers/{quote(pid, safe='')}/index.html",
                 "icon": data.get("icon", "📄"),
                 "tags": data.get("tags", []),
                 "versions": [],
@@ -131,7 +146,7 @@ def build_library() -> list[dict]:
 
 def render_index_html(papers: list[dict]) -> str:
     """生成论文库首页的 HTML 字符串（不写盘），供 webapp 复用。"""
-    return LIBRARY_TEMPLATE.replace("__PAPERS__", json.dumps(papers, ensure_ascii=False))
+    return LIBRARY_TEMPLATE.replace("__PAPERS__", json.dumps(papers, ensure_ascii=False).replace("<", "\\u003c"))
 
 
 def build_index(papers: list[dict]):
