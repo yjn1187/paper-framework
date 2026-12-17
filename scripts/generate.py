@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,14 @@ PROMPTS = ROOT / "prompts"
 CONTENT = ROOT / "content"
 
 BACKENDS = ("opencode", "codex", "manual")
+
+
+def backend_available(backend: str) -> tuple[bool, str]:
+    if backend == "codex":
+        return codex_compat.codex_available()
+    if backend != "manual" and shutil.which(backend) is None:
+        return False, f"未找到可执行文件：{backend}"
+    return True, ""
 
 
 def load_prompt(variant: str) -> str:
@@ -71,7 +80,11 @@ def guess_id(paper: str) -> str:
 
 def run_backend(backend: str, prompt: str, paper: str, out_path: Path, model: str | None,
                 version: str = "original"):
-    msg = build_message(prompt, paper, out_path.stem, version)
+    pid = out_path.stem if version == "original" else out_path.stem.removesuffix(f"__{version}")
+    # Codex 在项目根目录写入结果，输入文件仍按调用者的工作目录定位。
+    if backend == "codex" and os.path.isfile(paper):
+        paper = os.path.abspath(paper)
+    msg = build_message(prompt, paper, pid, version)
     before = {f.name for f in CONTENT.glob("*.json")}
     if backend == "opencode":
         cmd = ["opencode", "run", msg, "--format", "json", "--dir", str(ROOT)]
@@ -83,7 +96,13 @@ def run_backend(backend: str, prompt: str, paper: str, out_path: Path, model: st
         cmd = codex_compat.codex_cmd([msg])
         if model:
             cmd += ["--model", model]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=None)
+        proc = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
+                              encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            print(f"Codex 退出码 {proc.returncode}", file=sys.stderr)
+            if proc.stderr:
+                print(proc.stderr.strip(), file=sys.stderr)
+            return False
         text = _codex_assistant_text(proc.stdout) or proc.stdout
     else:
         raise ValueError(backend)
@@ -106,8 +125,9 @@ def run_backend(backend: str, prompt: str, paper: str, out_path: Path, model: st
         print(f"原始输出已保存 → {keep}", file=sys.stderr)
         return False
     # 规范化：补 datetime / id
-    data = retry
-    data.setdefault("id", out_path.stem)
+    data = json.loads(retry)
+    data.setdefault("id", pid)
+    data.setdefault("version", version)
     data.setdefault("date", datetime.now().strftime("%Y-%m-%d"))
     out_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"✓ content.json → {out_path}")
@@ -244,8 +264,9 @@ def main():
         if not args.paper:
             print("需要 --paper（arxiv 链接或 PDF 路径）", file=sys.stderr)
             return 1
-        if args.backend != "manual" and shutil.which(args.backend) is None:
-            print(f"未找到可执行文件：{args.backend}", file=sys.stderr)
+        available, note = backend_available(args.backend)
+        if not available:
+            print(note, file=sys.stderr)
             return 1
 
     pid = args.id or guess_id(args.paper or "paper")
@@ -266,4 +287,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        # 重定向到文件或管道时，Windows 默认编码可能无法表示中文和进度符号。
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main())

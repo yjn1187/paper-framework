@@ -276,7 +276,7 @@ function pollJob(jid){
     log.scrollTop=log.scrollHeight;
     if(j.full){$('fullbox').textContent=j.full;}
     if(j.status==='done'){clearInterval(timer);log.innerHTML+='\n<span class="ok">✓ 生成完成</span>';setStatus('ok','已完成');$('genBtn').disabled=false;if(j.pid){currentPid=j.pid;$('pid').value=j.pid;}if(j.stub){log.innerHTML+='\n<span>⚠ 注：产出是占位模板，请进编辑器补全内容。</span>';}$('toEditBtn').style.display='inline-flex';}
-    else if(j.status==='error'){clearInterval(timer);setStatus('err','失败，见日志');$('genBtn').disabled=false;if(j.raw){$('fullbox').textContent=j.raw;$('fullToggle').textContent='▾ 收起完整原始日志';$('fullbox').style.display='block';log.innerHTML+='\n> 无法解析 JSON，可在编辑器手填。';}}
+    else if(j.status==='error'){clearInterval(timer);setStatus('err','失败，见日志');$('genBtn').disabled=false;if(j.raw){$('fullbox').textContent=j.raw;$('fullToggle').textContent='▾ 收起完整原始日志';$('fullbox').style.display='block';}}
   },1500);
 }
 

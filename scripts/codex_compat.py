@@ -102,6 +102,36 @@ def make_fixed_catalog() -> str:
     return str(dst)
 
 
+def resolve_codex() -> list[str]:
+    """返回可直接交给 subprocess 的启动参数，不通过 shell 解释论文和提示词。"""
+    found = shutil.which("codex")
+    if not found:
+        raise FileNotFoundError("未找到 Codex CLI，请检查启动工作台的终端中的 PATH。")
+
+    entry = Path(found).absolute()
+    if os.name != "nt" or entry.suffix.lower() in (".exe", ".com"):
+        return [str(entry)]
+
+    # Windows 的 which 能匹配 npm 的 codex.cmd，但 CreateProcess("codex")
+    # 只会补 .exe。直接用 Node 运行 npm 入口，由它选择对应架构的二进制。
+    base = entry.parent
+    modules = base.parent if base.name == ".bin" else base / "node_modules"
+    script = modules / "@openai" / "codex" / "bin" / "codex.js"
+    local_node = base / "node.exe"
+    node = str(local_node) if local_node.is_file() else shutil.which("node.exe")
+    if script.is_file() and node:
+        return [node, str(script)]
+
+    # PATH 前面的启动脚本不可用时，仍可使用后面的独立安装。
+    native = shutil.which("codex.exe")
+    if native:
+        return [native]
+    raise FileNotFoundError(
+        f"找到了 {entry.name}，但无法启动 Codex。请检查 Node.js 和 @openai/codex "
+        "是否安装完整，或将 codex.exe 所在目录加入 PATH。"
+    )
+
+
 def codex_cmd(args: list[str]) -> list[str]:
     """构建 codex exec 命令，自动注入兼容的 model_catalog_json override。
 
@@ -109,9 +139,9 @@ def codex_cmd(args: list[str]) -> list[str]:
     - workspace-write：让 codex 能在项目目录内写 content.json（读取论文、提取图片后落盘）
     - --skip-git-repo-check：允许在非 git 目录运行
     """
-    catalog = make_fixed_catalog()
-    cmd = ["codex", "exec", *args, "--sandbox", "workspace-write",
+    cmd = [*resolve_codex(), "exec", *args, "--sandbox", "workspace-write",
            "--skip-git-repo-check", "--json"]
+    catalog = make_fixed_catalog()
     if catalog:
         cmd += ["-c", f"model_catalog_json={catalog}"]
     return cmd
@@ -119,9 +149,10 @@ def codex_cmd(args: list[str]) -> list[str]:
 
 def codex_available() -> tuple[bool, str]:
     """返回 (codex 是否可执行, 说明)。用于前端状态提示。"""
-    if shutil.which("codex") is None:
-        return False, ""
-    catalog = make_fixed_catalog()
-    if catalog:
-        return True, f"已自动生成兼容目录，沙箱 workspace-write"
+    try:
+        resolve_codex()
+    except FileNotFoundError as exc:
+        return False, str(exc)
+    if _user_catalog_path().is_file():
+        return True, "启动时自动生成兼容目录，沙箱 workspace-write"
     return True, "使用 codex 默认模型目录，沙箱 workspace-write"

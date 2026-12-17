@@ -128,13 +128,19 @@ def _opencode_assistant_text(raw):
 
 ### 3.1 命令（经 `codex_compat.py` 构造）
 
+网页和命令行都用 `resolve_codex()` 检查并定位启动程序。在 Windows 上，如果 PATH 中先找到
+npm 的 `codex.cmd`，框架会用 `node.exe` 直接执行对应的 `@openai/codex/bin/codex.js`。
+若找到独立的 `codex.exe`，则直接使用它的路径。无需将 npm 包内部的二进制目录手动加入 PATH。
+两种入口都在项目根目录运行 Codex，按 UTF-8 读取输出。
+
 ```python
 # codex_compat.codex_cmd([msg]) 返回：
-cmd = ["codex", "exec", msg,
+cmd = [*codex_compat.resolve_codex(), "exec", msg,
        "--sandbox", "workspace-write",
        "--skip-git-repo-check",
-       "--json",
-       "-c", f"model_catalog_json={catalog}"]      # catalog 是自动生成的兼容副本
+       "--json"]
+if catalog:
+    cmd += ["-c", f"model_catalog_json={catalog}"]
 ```
 
 等价于命令行：

@@ -81,26 +81,16 @@ def run_generation_job(job: dict, paper: str, backend: str, prompt_variant: str,
             job["status"] = "error"
             return
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, bufsize=1)
         text = ""
-        for line in proc.stdout:
-            text += line
-            line = line.rstrip("\n")
-            short = ""
-            if backend == "opencode":
-                short = _opencode_readable(line)
-            elif backend == "codex":
-                short = _codex_readable(line)
-            else:
-                short = line.strip()
-            if not short:
-                continue
-            # 日志展示得更完整：长内容给 <pre> 折叠控件标记，但仍记录全文到 raw
-            if len(short) > 1000:
-                short = short[:1000] + "…"
-            _job_log(job, short)
-        proc.wait()
+        readable = _codex_readable if backend == "codex" else _opencode_readable
+        with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                              bufsize=1) as proc:
+            for line in proc.stdout:
+                text += line
+                short = readable(line)
+                if short:
+                    _job_log(job, short[:1000] + "…" if len(short) > 1000 else short)
         job["full_log"] = text.strip()[-20000:]
         if proc.returncode != 0:
             _job_log(job, f"⚠ 进程退出码 {proc.returncode}（见上方输出，可能是 Agent 配置/工具问题）")
@@ -108,6 +98,8 @@ def run_generation_job(job: dict, paper: str, backend: str, prompt_variant: str,
             keep = CONTENT / f"{pid}.raw.txt"
             keep.write_text(text, encoding="utf-8")
             _job_log(job, f"原始输出已存 {keep.name}，可据此排查。")
+            job["status"] = "error"
+            return
 
         body = _assistant_text(backend, text)
         data = GEN._extract_json(body)
@@ -359,8 +351,9 @@ def api_generate():
         return jsonify({"error": f"unsupported backend: {backend}"}), 400
     if not paper:
         return jsonify({"error": "请填写 arXiv 链接或本地 PDF 路径"}), 400
-    if shutil.which(backend) is None:
-        return jsonify({"error": f"未找到可执行文件：{backend}"}), 400
+    available, note = GEN.backend_available(backend)
+    if not available:
+        return jsonify({"error": note}), 400
 
     pid = pid or GEN.guess_id(paper)
     # 版本文件：<pid>.json (original 默认) 或 <pid>__<version>.json
